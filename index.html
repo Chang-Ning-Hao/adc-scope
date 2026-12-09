@@ -1,0 +1,1443 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RGT6 ADC Scope</title>
+<!--
+  RGT6 ADC1 web oscilloscope.
+
+  Reads the raw ADC stream sent by the uart_adc firmware over USART2
+  (8 kHz, uint16 little-endian, 0..4095, no framing) directly from the
+  COM port using the Web Serial API. Open this file in Chrome or Edge
+  (desktop), click "連線", pick the USB-UART port (CH343, COM5).
+  Close any other serial terminal using that port first.
+  Append ?demo=1 to the URL to start with a simulated signal.
+-->
+<style>
+  :root {
+    --bg: #101418;
+    --panel: #181e24;
+    --border: #2a333c;
+    --text: #d8dee4;
+    --muted: #8b96a1;
+    --accent: #f5c542;
+    --ok: #4cd97b;
+    --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.4 "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; }
+  #status { color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
+  #status.ok { color: var(--ok); }
+  #status.err { color: var(--err); }
+  main {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  #scopeWrap {
+    flex: 1;
+    position: relative;
+    min-width: 0;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pane { position: relative; min-height: 0; }
+  .pane.raw { flex: 3; }
+  .pane.filt { flex: 2; }
+  .pane .title {
+    position: absolute; left: 70px; top: 6px;
+    font-size: 12px; color: #8b96a1; pointer-events: none;
+  }
+  .pane.filt .title { color: #6fd3ff; }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: #0a0d10;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: crosshair;
+  }
+  aside {
+    width: 270px;
+    flex-shrink: 0;
+    overflow-y: auto;
+    border-left: 1px solid var(--border);
+    background: var(--panel);
+    padding: 10px 12px;
+  }
+  fieldset {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin: 0 0 10px;
+    padding: 8px 10px 10px;
+  }
+  legend { color: var(--muted); padding: 0 4px; font-size: 12px; }
+  label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+  label span.v { color: var(--accent); font-variant-numeric: tabular-nums; min-width: 70px; text-align: right; }
+  select, input[type=number] {
+    background: #0f1418;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 3px 6px;
+    font: inherit;
+  }
+  input[type=number] { width: 80px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  button {
+    background: #24303a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 5px 12px;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #2e3c48; }
+  button.primary { background: #7a5f12; border-color: #a07c18; }
+  button.primary:hover { background: #8f7016; }
+  button.active { background: #1f5e35; border-color: #2c8a4d; }
+  button.stopped { background: #6b1f1f; border-color: #9a2c2c; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.rec { color: #ff8a8a; }
+  button.recording { background: #8a1c1c; border-color: #c03030; color: #fff; animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { background: #5a1212; } }
+  #recInfo { color: #ff8a8a; font-variant-numeric: tabular-nums; }
+  table.meas { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  table.meas td { padding: 2px 0; }
+  table.meas td:last-child { text-align: right; color: var(--accent); }
+  .hint { color: var(--muted); font-size: 12px; }
+  .stage {
+    border: 1px solid var(--border);
+    border-left: 3px solid #6fd3ff;
+    border-radius: 4px;
+    padding: 4px 6px 6px;
+    margin: 6px 0;
+    background: #141a20;
+  }
+  .stage.off { opacity: .5; border-left-color: var(--border); }
+  .stage .head { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .stage .head .name { flex: 1; }
+  .stage .head button { padding: 0 6px; font-size: 12px; }
+  .stage label { margin: 4px 0; font-size: 13px; }
+  .stage input[type=number] { width: 72px; }
+  .addrow { display: flex; gap: 6px; margin-top: 6px; }
+  .addrow select { flex: 1; }
+  @media (max-width: 760px) {
+    main { flex-direction: column; }
+    aside { width: auto; border-left: 0; border-top: 1px solid var(--border); }
+    #scopeWrap { height: 55vh; flex: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>RGT6 ADC1 示波器</h1>
+  <button id="btnConnect" class="primary">連線</button>
+  <button id="btnDisconnect" disabled>中斷</button>
+  <button id="btnDemo">模擬訊號</button>
+  <button id="btnRun" class="active">RUN</button>
+  <button id="btnSingle">SINGLE</button>
+  <button id="btnAuto">AUTO SET</button>
+  <button id="btnCsv" title="只存目前畫面上的波形">存畫面 CSV</button>
+  <button id="btnRec" class="rec">● 開始記錄</button>
+  <span id="recInfo"></span>
+  <span id="status">未連線</span>
+</header>
+<main>
+  <div id="scopeWrap">
+    <div class="pane raw"><canvas id="scope"></canvas></div>
+    <div class="pane filt"><canvas id="scopeF"></canvas><span class="title" id="filtTitle">濾波後</span></div>
+  </div>
+  <aside>
+    <fieldset>
+      <legend>垂直 (電壓)</legend>
+      <label>V/div
+        <select id="vdiv"></select>
+      </label>
+      <label>中心電壓 <span class="v" id="offsetVal"></span></label>
+      <input type="range" id="offset" min="-1" max="4.5" step="0.005" value="1.65">
+      <label>ADC 參考電壓 (V)
+        <input type="number" id="vref" value="3.3" step="0.01" min="0.5" max="5">
+      </label>
+    </fieldset>
+    <fieldset>
+      <legend>水平 (時間)</legend>
+      <label>Time/div
+        <select id="tdiv"></select>
+      </label>
+      <label>取樣率 (Hz)
+        <input type="number" id="fs" value="8000" step="1" min="1">
+      </label>
+      <div class="hint">滑鼠滾輪：調 Time/div；Shift+滾輪：調 V/div</div>
+    </fieldset>
+    <fieldset>
+      <legend>觸發</legend>
+      <label>模式
+        <select id="trigMode">
+          <option value="roll" selected>Roll (不觸發)</option>
+          <option value="auto">Auto</option>
+          <option value="normal">Normal</option>
+        </select>
+      </label>
+      <label>邊緣
+        <select id="trigEdge">
+          <option value="rise" selected>上升 ↑</option>
+          <option value="fall">下降 ↓</option>
+        </select>
+      </label>
+      <label>觸發準位 <span class="v" id="trigVal"></span></label>
+      <input type="range" id="trigLevel" min="0" max="3.3" step="0.005" value="1.65">
+      <label>觸發位置 <span class="v" id="preVal"></span></label>
+      <input type="range" id="pre" min="0" max="0.9" step="0.05" value="0.2">
+    </fieldset>
+    <fieldset>
+      <legend>量測 (畫面內)</legend>
+      <table class="meas">
+        <tr><td>Vmax</td><td id="mMax">-</td></tr>
+        <tr><td>Vmin</td><td id="mMin">-</td></tr>
+        <tr><td>Vpp</td><td id="mPp">-</td></tr>
+        <tr><td>Vavg</td><td id="mAvg">-</td></tr>
+        <tr><td>Vrms</td><td id="mRms">-</td></tr>
+        <tr><td>頻率</td><td id="mFreq">-</td></tr>
+        <tr><td>實際接收速率</td><td id="mRate">-</td></tr>
+        <tr><td>重新對齊次數</td><td id="mResync">0</td></tr>
+      </table>
+    </fieldset>
+    <fieldset>
+      <legend>濾波器（由上到下依序疊加）</legend>
+      <div id="stages"></div>
+      <div class="addrow">
+        <select id="addType">
+          <option value="bandpass">帶通 Band-pass</option>
+          <option value="notch">陷波 Notch</option>
+          <option value="rectify">整流 Rectify</option>
+          <option value="highpass">高通 High-pass</option>
+          <option value="lowpass">低通 Low-pass</option>
+        </select>
+        <button id="btnAddStage">＋ 疊加</button>
+      </div>
+      <div class="addrow">
+        <button id="btnPresetEmg" title="帶通 20–450 Hz → 陷波 60 Hz → 整流 → 低通 6 Hz（包絡）">EMG 範例</button>
+        <button id="btnClearStages">全部清除</button>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>濾波後視窗</legend>
+      <label>重採樣
+        <select id="fout">
+          <option value="8000">不重採樣</option>
+          <option value="2000">2000 Hz</option>
+          <option value="1000">1000 Hz</option>
+          <option value="500" selected>500 Hz</option>
+          <option value="250">250 Hz</option>
+        </select>
+      </label>
+      <div class="hint">重採樣前會先經過抗混疊低通（截止 = 0.4 × 新取樣率）</div>
+      <label>V/div
+        <select id="fvdiv"></select>
+      </label>
+      <label>中心電壓 <span class="v" id="foffsetVal"></span></label>
+      <input type="range" id="foffset" min="-3.5" max="3.5" step="0.001" value="0">
+      <button id="btnAutoF" style="margin-top:6px">AUTO（濾波視窗）</button>
+    </fieldset>
+    <fieldset>
+      <legend>濾波後量測 (畫面內)</legend>
+      <table class="meas">
+        <tr><td>Vmax</td><td id="fMax">-</td></tr>
+        <tr><td>Vmin</td><td id="fMin">-</td></tr>
+        <tr><td>Vpp</td><td id="fPp">-</td></tr>
+        <tr><td>Vavg</td><td id="fAvg">-</td></tr>
+        <tr><td>Vrms</td><td id="fRms">-</td></tr>
+      </table>
+    </fieldset>
+    <div class="hint">
+      資料格式：USART2 3 Mbps 8N1，每筆 uint16 little-endian (0–4095)。<br>
+      每台電腦讀取自己 USB 上的板子：按「連線」選擇板子的 COM 埠（Chrome / Edge）。
+    </div>
+  </aside>
+</main>
+
+<script>
+"use strict";
+
+/* ---------- Configuration ---------- */
+const BAUD = 3000000;
+const ADC_MAX = 4095;
+const CAPACITY = 1 << 19;            /* ring buffer: 524288 samples (~65 s @ 8 kHz) */
+const MASK = CAPACITY - 1;
+const DIV_X = 10;
+const DIV_Y = 8;
+const MEASURE_PERIOD_MS = 200;       /* measurements are recomputed 5x per second */
+const TRIG_QUEUE_MAX = 256;
+
+const VDIV_OPTIONS = [0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2];
+const FVDIV_OPTIONS = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2];
+const TDIV_OPTIONS = [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+
+/* ---------- State ---------- */
+const ring = new Uint16Array(CAPACITY);
+/* Filter-chain output after resampling (volts). Decimated sample m holds the
+ * output at raw index m * decim and is stored at dring[m & MASK]. */
+const dring = new Float32Array(CAPACITY);
+let decim = 1;                       /* raw samples per resampled output sample */
+let total = 0;                       /* samples written since start (monotonic) */
+let fPos = 0;                        /* next sample index to run through the filter chain */
+let pendingByte = -1;                /* leftover low byte from an odd-length chunk */
+let resyncCount = 0;
+
+let running = true;
+let singleArmed = false;
+let frozen = null;                   /* { data: Uint16Array, count } copied when stopped */
+
+/* trigger tracking: incremental scan over newly received samples only */
+let scanPos = 0;                     /* next absolute sample index to examine */
+let trigArmed = false;               /* hysteresis state */
+let trigQueue = [];                  /* absolute indices of detected edges (ascending) */
+let trigKey = "";
+let shownTrig = -1;                  /* trigger index currently on screen */
+let shownTrigTime = 0;               /* performance.now() when it was first shown */
+let viewStart = 0;                   /* absolute index of the first sample on screen */
+let viewTriggered = false;
+let viewHold = false;
+
+let port = null;
+let reader = null;
+let demoTimer = null;
+
+let rateBytes = 0;
+let rateT0 = performance.now();
+let lastMeasure = 0;
+let lastDrawTotal = -1;
+let dirty = true;
+
+/* ---------- DOM ---------- */
+const $ = (id) => document.getElementById(id);
+const canvas = $("scope");
+const ctx = canvas.getContext("2d");
+const canvasF = $("scopeF");
+const ctxF = canvasF.getContext("2d");
+const statusEl = $("status");
+
+function fmtV(v) {
+  const a = Math.abs(v);
+  if (a < 1) return (v * 1000).toFixed(1) + " mV";
+  return v.toFixed(3) + " V";
+}
+function fmtT(t) {
+  if (t < 1e-3) return (t * 1e6).toFixed(0) + " µs";
+  if (t < 1) return +(t * 1e3).toFixed(2) + " ms";
+  return +t.toFixed(2) + " s";
+}
+function fmtHz(f) {
+  if (!isFinite(f) || f <= 0) return "-";
+  if (f >= 1000) return (f / 1000).toFixed(3) + " kHz";
+  return f.toFixed(2) + " Hz";
+}
+
+for (const v of VDIV_OPTIONS) $("vdiv").add(new Option(fmtV(v) + "/div", v));
+for (const t of TDIV_OPTIONS) $("tdiv").add(new Option(fmtT(t) + "/div", t));
+for (const v of FVDIV_OPTIONS) $("fvdiv").add(new Option(fmtV(v) + "/div", v));
+$("vdiv").value = "0.5";
+$("tdiv").value = "0.01";
+$("fvdiv").value = "0.5";
+
+function setStatus(text, cls) {
+  statusEl.textContent = text;
+  statusEl.className = cls || "";
+}
+
+/* ---------- Settings persistence (per-browser convenience only) ---------- */
+const SETTINGS_KEY = "rgt6-scope-v2";   /* v2: default trigger mode changed to Roll */
+const PERSIST = ["vdiv", "tdiv", "offset", "vref", "fs", "trigMode", "trigEdge", "trigLevel", "pre", "fvdiv", "foffset", "fout"];
+function saveSettings() {
+  try {
+    const s = {};
+    for (const id of PERSIST) s[id] = $(id).value;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  } catch (e) { /* storage unavailable: ignore */ }
+}
+function loadSettings() {
+  try {
+    const s = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    for (const id of PERSIST) if (s[id] !== undefined) $(id).value = s[id];
+  } catch (e) { /* ignore */ }
+}
+loadSettings();
+
+/* ---------- Sample ingestion ---------- */
+/* Decode raw bytes into uint16 LE samples. The stream has no framing, so if
+ * we ever land on the wrong byte (value > 4095) we drop one byte to re-align. */
+function ingestBytes(bytes) {
+  rateBytes += bytes.length;
+  let i = 0;
+  if (pendingByte >= 0 && bytes.length > 0) {
+    const v = pendingByte | (bytes[0] << 8);
+    pendingByte = -1;
+    i = 1;
+    if (v > ADC_MAX) { resyncCount++; i = 0; }   /* misaligned: drop the stale byte */
+    else { ring[total & MASK] = v; total++; }
+  }
+  const n = bytes.length;
+  while (i + 1 < n) {
+    const v = bytes[i] | (bytes[i + 1] << 8);
+    if (v > ADC_MAX) { resyncCount++; i += 1; continue; }
+    ring[total & MASK] = v;
+    total++;
+    i += 2;
+  }
+  if (i < n) pendingByte = bytes[i];
+  filterNew();
+}
+
+/* ---------- Filter chain ----------
+ * Stages run in order on every sample (volts in, volts out); results go to
+ * dring (resampled). Band/high/low-pass are Butterworth (cascaded RBJ biquads), notch is
+ * an RBJ notch biquad, rectify is |x| (full) or max(x,0) (half). */
+const FILTER_KEY = "rgt6-filter-v1";
+const STAGE_INFO = {
+  bandpass: { name: "帶通", defaults: { low: 20, high: 450, order: 4 } },
+  notch:    { name: "陷波", defaults: { f0: 60, q: 30 } },
+  rectify:  { name: "整流", defaults: { mode: "full" } },
+  highpass: { name: "高通", defaults: { fc: 20, order: 2 } },
+  lowpass:  { name: "低通", defaults: { fc: 6, order: 2 } },
+};
+const BUTTER_Q = { 2: [Math.SQRT1_2], 4: [0.5411961, 1.3065630] };
+
+let chain = [];          /* user settings: [{ type, on, ...params }] */
+let ops = [];            /* compiled: [{ kind: "bq", b0..a2, z1, z2 } | { kind: "abs"|"half" }] */
+let opsPrimed = false;   /* states initialised to steady state for the first sample */
+
+function biquad(kind, f, q, fs) {
+  const w0 = 2 * Math.PI * f / fs, c = Math.cos(w0), al = Math.sin(w0) / (2 * q);
+  let b0, b1, b2;
+  if (kind === "lp") { b0 = (1 - c) / 2; b1 = 1 - c; b2 = b0; }
+  else if (kind === "hp") { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = b0; }
+  else { b0 = 1; b1 = -2 * c; b2 = 1; }                    /* notch */
+  const a0 = 1 + al;
+  return { kind: "bq", b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: -2 * c / a0, a2: (1 - al) / a0, z1: 0, z2: 0 };
+}
+
+function compileChain(fs) {
+  const nyq = fs / 2 * 0.98;
+  const clampF = (f) => Math.min(Math.max(Number(f) || 0, 0.01), nyq);
+  const out = [];
+  const butter = (kind, f, order) => { for (const q of BUTTER_Q[order] || BUTTER_Q[2]) out.push(biquad(kind, clampF(f), q, fs)); };
+  for (const st of chain) {
+    if (!st.on) continue;
+    if (st.type === "bandpass") {
+      const lo = clampF(st.low), hi = clampF(st.high);
+      butter("hp", Math.min(lo, hi), st.order);
+      butter("lp", Math.max(lo, hi), st.order);
+    } else if (st.type === "highpass") butter("hp", st.fc, st.order);
+    else if (st.type === "lowpass") butter("lp", st.fc, st.order);
+    else if (st.type === "notch") out.push(biquad("notch", clampF(st.f0), Math.max(0.1, Number(st.q) || 30), fs));
+    else if (st.type === "rectify") out.push({ kind: st.mode === "half" ? "half" : "abs" });
+  }
+  return out;
+}
+
+/* Start each biquad in its steady state for a constant input x, so the DC
+ * level of the raw signal does not produce a large start-up transient. */
+function primeOps(x) {
+  for (const op of ops) {
+    if (op.kind === "bq") {
+      const g = (op.b0 + op.b1 + op.b2) / (1 + op.a1 + op.a2);
+      const y = g * x;
+      op.z2 = op.b2 * x - op.a2 * y;
+      op.z1 = (op.b1 + op.b2) * x - (op.a1 + op.a2) * y;
+      x = y;
+    } else if (op.kind === "abs") x = Math.abs(x);
+    else x = Math.max(x, 0);
+  }
+  opsPrimed = true;
+}
+
+function filterNew() {
+  const start = Math.max(fPos, oldestIdx());
+  if (start >= total) return;
+  const k = (Number($("vref").value) || 3.3) / ADC_MAX;
+  if (!opsPrimed) primeOps(ring[start & MASK] * k);
+  const n = ops.length;
+  for (let i = start; i < total; i++) {
+    let x = ring[i & MASK] * k;
+    for (let s = 0; s < n; s++) {
+      const op = ops[s];
+      if (op.kind === "bq") {
+        const y = op.b0 * x + op.z1;
+        op.z1 = op.b1 * x - op.a1 * y + op.z2;
+        op.z2 = op.b2 * x - op.a2 * y;
+        x = y;
+      } else if (op.kind === "abs") x = x < 0 ? -x : x;
+      else if (x < 0) x = 0;
+    }
+    if (i % decim === 0) dring[(i / decim) & MASK] = x;
+  }
+  fPos = total;
+}
+
+/* Recompile and re-run the whole buffered history through the new chain.
+ * When resampling, a 4th-order Butterworth anti-alias low-pass at 0.4 x the
+ * output rate is appended to the chain before every decim-th sample is kept. */
+function rebuildFilters() {
+  const fs = Number($("fs").value) || 8000;
+  const fout = Math.min(fs, Number($("fout").value) || fs);
+  decim = Math.max(1, Math.round(fs / fout));
+  ops = compileChain(fs);
+  if (decim > 1) {
+    const fc = 0.4 * fs / decim;
+    for (const q of BUTTER_Q[4]) ops.push(biquad("lp", fc, q, fs));
+  }
+  opsPrimed = false;
+  fPos = oldestIdx();
+  filterNew();
+  if (!running && frozen) refreshFrozenFilt();
+  updateFiltTitle();
+  dirty = true;
+  lastMeasure = 0;
+}
+
+function stageSummary(st) {
+  if (st.type === "bandpass") return `帶通 ${st.low}–${st.high} Hz`;
+  if (st.type === "notch") return `陷波 ${st.f0} Hz`;
+  if (st.type === "rectify") return st.mode === "half" ? "半波整流" : "全波整流";
+  if (st.type === "highpass") return `高通 ${st.fc} Hz`;
+  return `低通 ${st.fc} Hz`;
+}
+function outRate() { return (Number($("fs").value) || 8000) / decim; }
+function updateFiltTitle() {
+  const on = chain.filter((st) => st.on);
+  let t = "濾波後：" + (on.length ? on.map(stageSummary).join(" → ") : "（無濾波）");
+  if (decim > 1) t += ` → 重採樣 ${+outRate().toFixed(1)} Hz`;
+  $("filtTitle").textContent = t;
+}
+
+function saveChain() {
+  try { localStorage.setItem(FILTER_KEY, JSON.stringify(chain)); } catch (e) { /* ignore */ }
+}
+function loadChain() {
+  try {
+    const c = JSON.parse(localStorage.getItem(FILTER_KEY) || "[]");
+    if (Array.isArray(c)) chain = c.filter((st) => STAGE_INFO[st.type]);
+  } catch (e) { /* ignore */ }
+}
+
+function numField(st, key, label, unit, step, min) {
+  const lab = document.createElement("label");
+  lab.textContent = label;
+  const inp = document.createElement("input");
+  inp.type = "number"; inp.step = step; inp.min = min; inp.value = st[key];
+  inp.addEventListener("change", () => { st[key] = Number(inp.value); saveChain(); rebuildFilters(); renderStages(); });
+  const wrap = document.createElement("span");
+  wrap.append(inp, " " + unit);
+  lab.append(wrap);
+  return lab;
+}
+function selField(st, key, label, options) {
+  const lab = document.createElement("label");
+  lab.textContent = label;
+  const sel = document.createElement("select");
+  for (const [v, t] of options) sel.add(new Option(t, v));
+  sel.value = String(st[key]);
+  sel.addEventListener("change", () => {
+    st[key] = isNaN(Number(sel.value)) ? sel.value : Number(sel.value);
+    saveChain(); rebuildFilters(); renderStages();
+  });
+  lab.append(sel);
+  return lab;
+}
+
+function renderStages() {
+  const box = $("stages");
+  box.textContent = "";
+  if (chain.length === 0) {
+    const p = document.createElement("div");
+    p.className = "hint";
+    p.textContent = "尚未加入濾波器。選擇類型後按「＋ 疊加」，可重複疊加多個。";
+    box.append(p);
+  }
+  chain.forEach((st, idx) => {
+    const div = document.createElement("div");
+    div.className = "stage" + (st.on ? "" : " off");
+    const head = document.createElement("div");
+    head.className = "head";
+    const chk = document.createElement("input");
+    chk.type = "checkbox"; chk.checked = st.on; chk.title = "啟用 / 停用";
+    chk.addEventListener("change", () => { st.on = chk.checked; saveChain(); rebuildFilters(); renderStages(); });
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = `${idx + 1}. ${STAGE_INFO[st.type].name}`;
+    const mk = (txt, title, fn, disabled) => {
+      const b = document.createElement("button");
+      b.textContent = txt; b.title = title; b.disabled = !!disabled;
+      b.addEventListener("click", () => { fn(); saveChain(); rebuildFilters(); renderStages(); });
+      return b;
+    };
+    head.append(chk, name,
+      mk("↑", "往前移", () => { [chain[idx - 1], chain[idx]] = [chain[idx], chain[idx - 1]]; }, idx === 0),
+      mk("↓", "往後移", () => { [chain[idx + 1], chain[idx]] = [chain[idx], chain[idx + 1]]; }, idx === chain.length - 1),
+      mk("✕", "移除", () => { chain.splice(idx, 1); }));
+    div.append(head);
+    const orders = [[2, "2 階"], [4, "4 階"]];
+    if (st.type === "bandpass") {
+      div.append(numField(st, "low", "低截止", "Hz", 1, 0.1), numField(st, "high", "高截止", "Hz", 1, 0.1),
+                 selField(st, "order", "階數", orders));
+    } else if (st.type === "notch") {
+      div.append(numField(st, "f0", "中心頻率", "Hz", 1, 0.1), numField(st, "q", "Q 值（越大越窄）", "", 1, 0.1));
+    } else if (st.type === "rectify") {
+      div.append(selField(st, "mode", "方式", [["full", "全波 |x|"], ["half", "半波 max(x,0)"]]));
+    } else {
+      div.append(numField(st, "fc", "截止頻率", "Hz", 1, 0.1), selField(st, "order", "階數", orders));
+    }
+    /* warn when a corner frequency is above the resampled Nyquist limit */
+    const nyqOut = outRate() / 2;
+    const fHigh = st.type === "bandpass" ? Math.max(st.low, st.high)
+                : st.type === "notch" ? st.f0
+                : (st.type === "lowpass" || st.type === "highpass") ? st.fc : 0;
+    if (decim > 1 && fHigh > nyqOut * 0.8) {
+      const w = document.createElement("div");
+      w.className = "hint";
+      w.style.color = "#ffb86b";
+      w.textContent = `注意：重採樣到 ${+outRate().toFixed(1)} Hz 後只保留約 ${Math.round(0.4 * outRate())} Hz 以下的成分`;
+      div.append(w);
+    }
+    box.append(div);
+  });
+}
+
+function addStage(type) {
+  chain.push(Object.assign({ type, on: true }, STAGE_INFO[type].defaults));
+  saveChain(); rebuildFilters(); renderStages();
+}
+
+/* ---------- Serial (each PC reads the board on its own COM port) ----------
+ * Web Serial only exists on secure pages: https (tools/adc_server.py),
+ * localhost, or the HTML file opened locally. */
+const SERVED = location.protocol === "http:" || location.protocol === "https:";
+
+async function connect() {
+  if (!("serial" in navigator)) {
+    setStatus(window.isSecureContext
+      ? "此瀏覽器不支援 Web Serial，請用 Chrome 或 Edge"
+      : "需用 https:// 開啟本網頁才能讀取 COM 埠", "err");
+    return;
+  }
+  stopDemo();
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: BAUD, dataBits: 8, stopBits: 1, parity: "none", bufferSize: 1 << 20 });
+  } catch (e) {
+    setStatus("連線失敗：" + e.message, "err");
+    port = null;
+    return;
+  }
+  pendingByte = -1;
+  $("btnConnect").disabled = true;
+  $("btnDisconnect").disabled = false;
+  setStatus("已連線，接收中…", "ok");
+  readLoop();
+}
+
+async function readLoop() {
+  while (port && port.readable) {
+    reader = port.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) ingestBytes(value);
+      }
+    } catch (e) {
+      /* framing/overrun errors: keep reading unless the port went away */
+      if (!port) break;
+      pendingByte = -1;
+      setStatus("讀取錯誤：" + e.message + "（已自動繼續接收）", "err");
+    } finally {
+      reader.releaseLock();
+      reader = null;
+    }
+  }
+}
+
+async function disconnect() {
+  const p = port;
+  port = null;
+  try { if (reader) await reader.cancel(); } catch (e) { /* ignore */ }
+  try { if (p) await p.close(); } catch (e) { /* ignore */ }
+  $("btnConnect").disabled = false;
+  $("btnDisconnect").disabled = true;
+  setStatus("已中斷");
+}
+
+if ("serial" in navigator) {
+  navigator.serial.addEventListener("disconnect", () => {
+    if (port) { port = null; $("btnConnect").disabled = false; $("btnDisconnect").disabled = true; setStatus("裝置已拔除", "err"); }
+  });
+}
+
+/* ---------- Demo signal (for trying the UI without the board) ---------- */
+function startDemo() {
+  if (port) return;
+  stopDemo();
+  let phase = 0;
+  let last = performance.now();
+  demoTimer = setInterval(() => {
+    const now = performance.now();
+    const fs = Number($("fs").value) || 8000;
+    const n = Math.round((now - last) / 1000 * fs);
+    last += n / fs * 1000;
+    const bytes = new Uint8Array(n * 2);
+    for (let k = 0; k < n; k++) {
+      phase += 2 * Math.PI * 50 / fs;
+      const v = 2048 + 1200 * Math.sin(phase) + 300 * Math.sin(phase * 7.3) + (Math.random() - 0.5) * 60;
+      const s = Math.max(0, Math.min(ADC_MAX, Math.round(v)));
+      bytes[2 * k] = s & 0xff;
+      bytes[2 * k + 1] = s >> 8;
+    }
+    ingestBytes(bytes);
+  }, 10);
+  $("btnDemo").classList.add("active");
+  setStatus("模擬訊號：50 Hz 正弦 + 諧波", "ok");
+}
+function stopDemo() {
+  if (demoTimer) clearInterval(demoTimer);
+  demoTimer = null;
+  $("btnDemo").classList.remove("active");
+}
+
+/* ---------- Settings snapshot ---------- */
+function settings() {
+  const vref = Number($("vref").value) || 3.3;
+  const fs = Number($("fs").value) || 8000;
+  const tdiv = Number($("tdiv").value);
+  return {
+    vdiv: Number($("vdiv").value),
+    tdiv,
+    center: Number($("offset").value),
+    vref,
+    fs,
+    mode: $("trigMode").value,
+    edge: $("trigEdge").value,
+    level: Number($("trigLevel").value),
+    pre: Number($("pre").value),
+    k: vref / ADC_MAX,
+    count: Math.max(2, Math.round(tdiv * DIV_X * fs)),
+    fvdiv: Number($("fvdiv").value),
+    fcenter: Number($("foffset").value),
+  };
+}
+
+function oldestIdx() { return total - Math.min(total, CAPACITY); }
+
+/* ---------- Trigger: scan only the samples received since the last frame ---------- */
+function resetTrigger() {
+  scanPos = total;
+  trigArmed = false;
+  trigQueue = [];
+  shownTrig = -1;
+}
+
+function scanTrigger(s) {
+  const key = s.edge + "|" + s.level + "|" + s.vref;
+  if (key !== trigKey) {
+    trigKey = key;
+    resetTrigger();
+    scanPos = Math.max(oldestIdx(), total - s.count * 2);   /* look back a little after a change */
+  }
+  const lvl = s.level / s.k;
+  const hyst = Math.max(3, 0.01 * ADC_MAX);
+  let i = Math.max(scanPos, oldestIdx());
+  const end = total;
+  let armed = trigArmed;
+  if (s.edge === "rise") {
+    for (; i < end; i++) {
+      const v = ring[i & MASK];
+      if (v < lvl - hyst) armed = true;
+      else if (armed && v >= lvl) { armed = false; trigQueue.push(i); }
+    }
+  } else {
+    for (; i < end; i++) {
+      const v = ring[i & MASK];
+      if (v > lvl + hyst) armed = true;
+      else if (armed && v <= lvl) { armed = false; trigQueue.push(i); }
+    }
+  }
+  trigArmed = armed;
+  scanPos = end;
+  if (trigQueue.length > TRIG_QUEUE_MAX) trigQueue.splice(0, trigQueue.length - TRIG_QUEUE_MAX);
+}
+
+/* Decide which window to show; sets viewStart / viewTriggered / viewHold. */
+function updateView(s, now) {
+  const count = s.count;
+  if (s.mode === "roll") {
+    viewStart = total - count; viewTriggered = false; viewHold = false;
+    return false;
+  }
+  scanTrigger(s);
+  const preN = Math.round(count * s.pre);
+  const postN = count - preN;
+  const oldest = oldestIdx();
+
+  /* newest edge that already has its full post-trigger part received */
+  let t = -1;
+  for (let q = trigQueue.length - 1; q >= 0; q--) {
+    const idx = trigQueue[q];
+    if (idx + postN <= total && idx - preN >= oldest) { t = idx; break; }
+  }
+  /* drop edges that can no longer be displayed */
+  while (trigQueue.length && trigQueue[0] - preN < oldest) trigQueue.shift();
+
+  if (t >= 0 && t !== shownTrig) {
+    shownTrig = t;
+    shownTrigTime = now;
+    viewStart = t - preN; viewTriggered = true; viewHold = false;
+    return true;                                    /* new trigger event */
+  }
+
+  const winSec = count / s.fs;
+  const autoTimeout = Math.max(150, winSec * 1200); /* ms */
+  if (s.mode === "auto" && (shownTrig < 0 || now - shownTrigTime > autoTimeout)) {
+    viewStart = total - count; viewTriggered = false; viewHold = false;   /* free-run */
+  } else if (shownTrig >= 0 && shownTrig - preN >= oldest) {
+    viewStart = shownTrig - preN; viewTriggered = s.mode === "auto"; viewHold = s.mode === "normal";
+  } else {
+    viewStart = total - count; viewTriggered = false; viewHold = true;
+  }
+  return false;
+}
+
+/* Accessor for the samples on screen: live ring, or a frozen copy when stopped. */
+/* Resampled points inside raw window [start, start+count):
+ * point j is decimated sample (first + j), i.e. raw index (first + j) * decim. */
+function filtWindow(start, count) {
+  const first = Math.ceil(start / decim);
+  const last = Math.floor((start + count - 1) / decim);
+  return { first, n: Math.max(0, last - first + 1), x0: first * decim - start };
+}
+function filtValue(m) {
+  const idx = m * decim;
+  return (idx < oldestIdx() || idx >= fPos) ? NaN : dring[m & MASK];
+}
+
+/* Accessor for what is on screen: live buffers, or frozen copies when stopped.
+ *   raw(j)  : ADC code of raw sample j (or -1)
+ *   fn/fget : resampled filter output points; fx0/fstep place them on the raw time axis */
+function makeView(s) {
+  if (!running && frozen) {
+    const d = frozen.data, f = frozen.fdata;
+    return {
+      start: frozen.start, count: frozen.count,
+      raw: (j) => (j < d.length ? d[j] : -1),
+      fn: f.length, fget: (j) => f[j], fx0: frozen.fx0, fstep: frozen.fstep,
+    };
+  }
+  const start = viewStart, oldest = oldestIdx(), end = total;
+  const w = filtWindow(start, s.count);
+  return {
+    start, count: s.count,
+    raw: (j) => { const idx = start + j; return (idx < oldest || idx >= end) ? -1 : ring[idx & MASK]; },
+    fn: w.n, fget: (j) => filtValue(w.first + j), fx0: w.x0, fstep: decim,
+  };
+}
+
+function freezeCurrent(s) {
+  const view = makeView(s);
+  const data = new Int16Array(view.count);
+  for (let j = 0; j < view.count; j++) data[j] = view.raw(j);
+  const fdata = new Float32Array(view.fn);
+  for (let j = 0; j < view.fn; j++) fdata[j] = view.fget(j);
+  frozen = { data, fdata, count: view.count, start: viewStart, fx0: view.fx0, fstep: view.fstep };
+}
+
+/* Filter chain / resampling changed while stopped: re-read the frozen window. */
+function refreshFrozenFilt() {
+  const w = filtWindow(frozen.start, frozen.count);
+  frozen.fdata = new Float32Array(w.n);
+  for (let j = 0; j < w.n; j++) frozen.fdata[j] = filtValue(w.first + j);
+  frozen.fx0 = w.x0;
+  frozen.fstep = decim;
+}
+
+/* ---------- Measurements ---------- */
+/* get(j) returns volts, or NaN where there is no data */
+function measure(count, get, fs) {
+  let mn = Infinity, mx = -Infinity, sum = 0, sq = 0, n = 0;
+  for (let j = 0; j < count; j++) {
+    const v = get(j);
+    if (Number.isNaN(v)) continue;
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+    sum += v; sq += v * v; n++;
+  }
+  if (n === 0) return null;
+  const avg = sum / n;
+  /* frequency: rising crossings of the mid level with 10% hysteresis */
+  const mid = (mx + mn) / 2, h = (mx - mn) * 0.1;
+  let armed = false, first = -1, last = -1, cycles = 0;
+  if (mx - mn > 0.01) {
+    for (let j = 0; j < count; j++) {
+      const v = get(j);
+      if (Number.isNaN(v)) continue;
+      if (v < mid - h) armed = true;
+      else if (armed && v > mid + h) {
+        armed = false;
+        if (first < 0) first = j; else { last = j; cycles++; }
+      }
+    }
+  }
+  const freq = cycles > 0 ? cycles / ((last - first) / fs) : NaN;
+  return { mn, mx, avg, rms: Math.sqrt(sq / n), freq };
+}
+function rawVolts(view, k) {
+  return (j) => { const r = view.raw(j); return r < 0 ? NaN : r * k; };
+}
+
+/* ---------- Drawing ---------- */
+function resizeOne(cv) {
+  const r = cv.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(100, Math.round(r.width * dpr));
+  const h = Math.max(60, Math.round(r.height * dpr));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; return true; }
+  return false;
+}
+function resizeCanvas() {
+  const a = resizeOne(canvas);
+  const b = resizeOne(canvasF);
+  return a || b;
+}
+
+/* Draw one scope pane.
+ *   o.count, o.get(j) -> volts or NaN, o.vdiv, o.center, o.color,
+ *   o.trigger: { level, pre } or null, o.info (top-center text), o.tag/o.tagColor */
+function drawPane(cv, ctx, o) {
+  const W = cv.width, H = cv.height;
+  const dpr = window.devicePixelRatio || 1;
+  ctx.clearRect(0, 0, W, H);
+
+  /* grid */
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= DIV_X; i++) {
+    const x = Math.round(i * W / DIV_X) + 0.5;
+    ctx.strokeStyle = (i === DIV_X / 2) ? "#4a5a68" : "#26313b";
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let i = 0; i <= DIV_Y; i++) {
+    const y = Math.round(i * H / DIV_Y) + 0.5;
+    ctx.strokeStyle = (i === DIV_Y / 2) ? "#4a5a68" : "#26313b";
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+  ctx.strokeStyle = "#4a5a68";
+  ctx.beginPath();
+  for (let i = 0; i <= DIV_X * 5; i++) {
+    const x = Math.round(i * W / (DIV_X * 5)) + 0.5;
+    ctx.moveTo(x, H / 2 - 4 * dpr); ctx.lineTo(x, H / 2 + 4 * dpr);
+  }
+  for (let i = 0; i <= DIV_Y * 5; i++) {
+    const y = Math.round(i * H / (DIV_Y * 5)) + 0.5;
+    ctx.moveTo(W / 2 - 4 * dpr, y); ctx.lineTo(W / 2 + 4 * dpr, y);
+  }
+  ctx.stroke();
+
+  const vTop = o.center + o.vdiv * DIV_Y / 2;
+  const yScale = H / (o.vdiv * DIV_Y);
+  const yOf = (v) => (vTop - v) * yScale;
+
+  /* 0 V marker and trigger level/position */
+  ctx.setLineDash([6 * dpr, 4 * dpr]);
+  const y0 = yOf(0);
+  if (y0 >= 0 && y0 <= H) {
+    ctx.strokeStyle = "#5c7a92";
+    ctx.beginPath(); ctx.moveTo(0, y0); ctx.lineTo(W, y0); ctx.stroke();
+  }
+  if (o.trigger) {
+    const yt = yOf(o.trigger.level);
+    ctx.strokeStyle = "rgba(255,107,107,.7)";
+    ctx.beginPath(); ctx.moveTo(0, yt); ctx.lineTo(W, yt); ctx.stroke();
+    const xt = o.trigger.pre * W;
+    ctx.beginPath(); ctx.moveTo(xt, 0); ctx.lineTo(xt, H); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  /* trace (clamped to the pane so huge values cannot stall the rasterizer).
+   * Point j sits at raw-sample position x0 + j*step on a span of o.span samples. */
+  const n = o.count;
+  const x0 = o.x0 || 0, step = o.step || 1, span = Math.max(1, o.span);
+  const xOf = (j) => (x0 + j * step) / span * W;
+  const yc = (v) => Math.max(-H, Math.min(2 * H, yOf(v)));
+  ctx.strokeStyle = o.color;
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.beginPath();
+  if (n <= W * 2) {
+    let started = false;
+    for (let j = 0; j < n; j++) {
+      const v = o.get(j);
+      if (Number.isNaN(v)) { started = false; continue; }
+      const x = xOf(j), y = yc(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+  } else {
+    /* too many points: draw min/max per pixel column */
+    const colMin = new Float32Array(W).fill(Infinity);
+    const colMax = new Float32Array(W).fill(-Infinity);
+    for (let j = 0; j < n; j++) {
+      const v = o.get(j);
+      if (Number.isNaN(v)) continue;
+      const px = Math.min(W - 1, Math.max(0, Math.floor(xOf(j))));
+      if (v < colMin[px]) colMin[px] = v;
+      if (v > colMax[px]) colMax[px] = v;
+    }
+    for (let px = 0; px < W; px++) {
+      if (colMax[px] === -Infinity) continue;
+      ctx.moveTo(px + 0.5, yc(colMax[px]));
+      ctx.lineTo(px + 0.5, yc(colMin[px]) + 1);
+    }
+  }
+  ctx.stroke();
+
+  /* labels */
+  ctx.font = `${12 * dpr}px "Segoe UI", sans-serif`;
+  ctx.fillStyle = "#8b96a1";
+  ctx.textBaseline = "top";
+  ctx.textAlign = "center";
+  if (o.info) ctx.fillText(o.info, W / 2, 6 * dpr);
+  ctx.textAlign = "left";
+  const decimals = o.vdiv < 0.01 ? 4 : (o.vdiv < 0.1 ? 3 : 2);
+  for (let i = 0; i <= DIV_Y; i++) {
+    const v = vTop - i * o.vdiv;
+    ctx.fillText(v.toFixed(decimals) + " V", 4 * dpr, Math.min(H - 16 * dpr, i * H / DIV_Y + 2 * dpr));
+  }
+  if (o.tag) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = o.tagColor || "#f5c542";
+    ctx.fillText(o.tag, W - 8 * dpr, 6 * dpr);
+    ctx.textAlign = "left";
+  }
+}
+
+function draw(view, s) {
+  resizeCanvas();
+  let tag;
+  if (!running) tag = "STOP";
+  else if (singleArmed) tag = "SINGLE";
+  else if (s.mode === "roll") tag = "ROLL";
+  else if (viewHold) tag = "WAIT";
+  else tag = viewTriggered ? "TRIG'D" : "AUTO";
+  const tagColor = tag === "STOP" ? "#ff6b6b" : (tag === "TRIG'D" ? "#4cd97b" : "#f5c542");
+
+  drawPane(canvas, ctx, {
+    count: view.count,
+    span: view.count - 1,
+    get: rawVolts(view, s.k),
+    vdiv: s.vdiv,
+    center: s.center,
+    color: "#f5c542",
+    trigger: s.mode !== "roll" ? { level: s.level, pre: s.pre } : null,
+    info: `原始   ${fmtV(s.vdiv)}/div   ${fmtT(s.tdiv)}/div   中心 ${s.center.toFixed(3)} V   fs ${s.fs} Hz`,
+    tag, tagColor,
+  });
+  drawPane(canvasF, ctxF, {
+    count: view.fn,
+    get: view.fget,
+    x0: view.fx0,
+    step: view.fstep,
+    span: view.count - 1,
+    vdiv: s.fvdiv,
+    center: s.fcenter,
+    color: "#6fd3ff",
+    trigger: null,
+    info: `${fmtV(s.fvdiv)}/div   中心 ${s.fcenter.toFixed(3)} V   ${+(s.fs / view.fstep).toFixed(1)} Hz`,
+    tag: running ? "" : "STOP",
+    tagColor: "#ff6b6b",
+  });
+}
+
+/* ---------- Main loop ---------- */
+function frame() {
+  const now = performance.now();
+  const s = settings();
+
+  if (running) {
+    const newTrig = updateView(s, now);
+    if (singleArmed && newTrig) {
+      singleArmed = false;
+      freezeCurrent(s);
+      running = false;
+      updateRunButton();
+      dirty = true;
+    }
+  }
+
+  /* only redraw when something changed */
+  const live = running && total !== lastDrawTotal;
+  if (live || dirty || resizeCanvas()) {
+    const view = makeView(s);
+    draw(view, s);
+    lastDrawTotal = total;
+    dirty = false;
+
+    if (now - lastMeasure >= MEASURE_PERIOD_MS) {
+      lastMeasure = now;
+      const m = measure(view.count, rawVolts(view, s.k), s.fs);
+      $("mMax").textContent = m ? fmtV(m.mx) : "-";
+      $("mMin").textContent = m ? fmtV(m.mn) : "-";
+      $("mPp").textContent = m ? fmtV(m.mx - m.mn) : "-";
+      $("mAvg").textContent = m ? fmtV(m.avg) : "-";
+      $("mRms").textContent = m ? fmtV(m.rms) : "-";
+      $("mFreq").textContent = m ? fmtHz(m.freq) : "-";
+      const f = measure(view.fn, view.fget, s.fs / view.fstep);
+      $("fMax").textContent = f ? fmtV(f.mx) : "-";
+      $("fMin").textContent = f ? fmtV(f.mn) : "-";
+      $("fPp").textContent = f ? fmtV(f.mx - f.mn) : "-";
+      $("fAvg").textContent = f ? fmtV(f.avg) : "-";
+      $("fRms").textContent = f ? fmtV(f.rms) : "-";
+    }
+  }
+
+  if (now - rateT0 >= 1000) {
+    const rate = rateBytes / 2 / ((now - rateT0) / 1000);
+    rateBytes = 0;
+    rateT0 = now;
+    $("mRate").textContent = rate > 0 ? Math.round(rate) + " S/s" : "0（沒有收到資料）";
+    $("mResync").textContent = resyncCount;
+  }
+  requestAnimationFrame(frame);
+}
+
+/* ---------- Controls ---------- */
+function updateLabels() {
+  $("offsetVal").textContent = Number($("offset").value).toFixed(3) + " V";
+  $("foffsetVal").textContent = Number($("foffset").value).toFixed(3) + " V";
+  $("trigVal").textContent = Number($("trigLevel").value).toFixed(3) + " V";
+  $("preVal").textContent = Math.round(Number($("pre").value) * 100) + " %";
+  const vref = Number($("vref").value) || 3.3;
+  $("trigLevel").max = vref;
+}
+function updateRunButton() {
+  $("btnRun").textContent = running ? "RUN" : "STOP";
+  $("btnRun").classList.toggle("active", running);
+  $("btnRun").classList.toggle("stopped", !running);
+  $("btnSingle").classList.toggle("active", singleArmed);
+}
+
+for (const id of PERSIST) {
+  $(id).addEventListener("input", () => {
+    updateLabels();
+    saveSettings();
+    dirty = true;
+    lastMeasure = 0;
+    if (id === "tdiv" || id === "pre" || id === "fs" || id === "trigMode") shownTrig = -1;
+    if (id === "fs" || id === "vref" || id === "fout") { rebuildFilters(); renderStages(); }
+  });
+}
+
+$("btnAddStage").onclick = () => addStage($("addType").value);
+$("btnClearStages").onclick = () => { chain = []; saveChain(); rebuildFilters(); renderStages(); };
+$("btnPresetEmg").onclick = () => {
+  chain = [
+    Object.assign({ type: "bandpass", on: true }, STAGE_INFO.bandpass.defaults),
+    Object.assign({ type: "notch", on: true }, STAGE_INFO.notch.defaults),
+    Object.assign({ type: "rectify", on: true }, STAGE_INFO.rectify.defaults),
+    Object.assign({ type: "lowpass", on: true }, STAGE_INFO.lowpass.defaults),
+  ];
+  saveChain(); rebuildFilters(); renderStages();
+};
+$("btnAutoF").onclick = () => {
+  const s = settings();
+  const view = makeView(s);
+  const m = measure(view.fn, view.fget, s.fs / view.fstep);
+  if (!m) return;
+  const pp = Math.max(m.mx - m.mn, 0.0004);
+  const vdiv = FVDIV_OPTIONS.find((d) => d * DIV_Y * 0.8 >= pp) || FVDIV_OPTIONS[FVDIV_OPTIONS.length - 1];
+  $("fvdiv").value = String(vdiv);
+  $("foffset").value = ((m.mx + m.mn) / 2).toFixed(4);
+  updateLabels();
+  saveSettings();
+  dirty = true;
+};
+
+$("btnConnect").onclick = connect;
+$("btnDisconnect").onclick = disconnect;
+$("btnDemo").onclick = () => (demoTimer ? (stopDemo(), setStatus("模擬已停止")) : startDemo());
+$("btnRun").onclick = () => {
+  const s = settings();
+  if (running) { freezeCurrent(s); running = false; }
+  else { running = true; frozen = null; shownTrig = -1; }
+  singleArmed = false;
+  updateRunButton();
+  dirty = true;
+};
+$("btnSingle").onclick = () => {
+  if ($("trigMode").value === "roll") $("trigMode").value = "normal";
+  singleArmed = true;
+  running = true;
+  frozen = null;
+  resetTrigger();
+  updateRunButton();
+  dirty = true;
+};
+$("btnAuto").onclick = () => {
+  const s = settings();
+  const n = Math.min(total, Math.round(s.fs * 0.5));
+  if (n < 10) return;
+  let mn = Infinity, mx = -Infinity;
+  for (let i = total - n; i < total; i++) { const v = ring[i & MASK] * s.k; if (v < mn) mn = v; if (v > mx) mx = v; }
+  const pp = Math.max(mx - mn, 0.004);
+  const vdiv = VDIV_OPTIONS.find((d) => d * DIV_Y * 0.8 >= pp) || VDIV_OPTIONS[VDIV_OPTIONS.length - 1];
+  $("vdiv").value = String(vdiv);
+  $("offset").value = ((mx + mn) / 2).toFixed(3);
+  $("trigLevel").value = ((mx + mn) / 2).toFixed(3);
+  /* time base: aim for ~3 periods on screen if a period is measurable */
+  const start = total - n;
+  const m = measure(n, (j) => ring[(start + j) & MASK] * s.k, s.fs);
+  if (m && isFinite(m.freq) && m.freq > 0) {
+    const want = 3 / m.freq / DIV_X;
+    const tdiv = TDIV_OPTIONS.find((t) => t >= want) || TDIV_OPTIONS[TDIV_OPTIONS.length - 1];
+    $("tdiv").value = String(tdiv);
+  }
+  shownTrig = -1;
+  updateLabels();
+  saveSettings();
+  dirty = true;
+};
+$("btnCsv").onclick = () => {
+  const s = settings();
+  const view = makeView(s);
+  const lines = ["time_s,voltage_V,filtered_V"];
+  for (let j = 0; j < view.count; j++) {
+    const r = view.raw(j);
+    if (r < 0) continue;
+    const p = (j - view.fx0) / view.fstep;          /* resampled point at this raw sample? */
+    const fv = (Number.isInteger(p) && p >= 0 && p < view.fn) ? view.fget(p) : NaN;
+    lines.push((j / s.fs).toFixed(6) + "," + (r * s.k).toFixed(5) + "," + (Number.isNaN(fv) ? "" : fv.toFixed(6)));
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" }));
+  a.download = "adc_" + new Date().toISOString().replace(/[:.]/g, "-") + ".csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+/* ---------- Recording: stream every received sample to a CSV file ----------
+ * Samples are taken from the ring buffer every RECORD_FLUSH_MS, so recording
+ * is independent of RUN/STOP and of what is on screen. With the File System
+ * Access API (Chrome/Edge) the CSV is written to disk as it grows; otherwise
+ * it is kept in memory and downloaded when recording stops. */
+const RECORD_FLUSH_MS = 200;
+let rec = null;
+
+function fmtDuration(sec) {
+  const h = Math.floor(sec / 3600), m = Math.floor(sec / 60) % 60, s = Math.floor(sec % 60);
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+}
+function fmtBytes(b) {
+  if (b < 1024 * 1024) return (b / 1024).toFixed(0) + " KB";
+  if (b < 1024 * 1024 * 1024) return (b / 1024 / 1024).toFixed(1) + " MB";
+  return (b / 1024 / 1024 / 1024).toFixed(2) + " GB";
+}
+
+/* Wall-clock source for the CSV start/end times. When the page is served by
+ * tools/adc_server.py this is its NTP-corrected clock; otherwise the PC clock. */
+async function getNetClock() {
+  if (SERVED) {
+    try {
+      const t0 = performance.now();
+      const st = await (await fetch("time", { cache: "no-store" })).json();
+      const rtt = performance.now() - t0;
+      const offsetMs = st.now_ms - (Date.now() - rtt / 2);
+      if (st.ntp_ok) return { offsetMs, source: "NTP " + st.server };
+      return { offsetMs, source: "server PC clock" };
+    } catch (e) { /* fall through */ }
+  }
+  return { offsetMs: 0, source: "PC clock" };
+}
+
+/* "2026-10-14 10:23:45.123 +08:00" in the viewer's local time zone */
+function fmtWall(ms) {
+  const d = new Date(ms);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  const off = -d.getTimezoneOffset();
+  const sign = off >= 0 ? "+" : "-";
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+         `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)} ` +
+         `${sign}${p(Math.floor(Math.abs(off) / 60))}:${p(Math.abs(off) % 60)}`;
+}
+
+/* Metadata block at the top of the CSV. The end line is written as a
+ * same-length placeholder and overwritten in place when recording stops. */
+function recMeta(r, endMs) {
+  const start = fmtWall(r.startMs);
+  const end = endMs === undefined ? "(recording)".padEnd(start.length) : fmtWall(endMs);
+  return `start_time,${start},${r.clockSource}\n` +
+         `end_time,${end},${r.clockSource}\n` +
+         "\n" +
+         "time_s,voltage_V,adc_raw,filtered_V\n";
+}
+
+async function startRecording() {
+  if (rec) return;
+  const s = settings();
+  const clk = await getNetClock();
+  const name = "adc_rec_" + fmtWall(Date.now() + clk.offsetMs).slice(0, 19).replace(/[: ]/g, "-") + ".csv";
+  let writable = null;
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: name,
+        types: [{ description: "CSV", accept: { "text/csv": [".csv"] } }],
+      });
+      writable = await handle.createWritable();
+    } catch (e) {
+      if (e.name === "AbortError") return;           /* user cancelled the dialog */
+      writable = null;                               /* fall back to in-memory */
+    }
+  }
+  rec = {
+    writable,
+    parts: writable ? null : [],
+    name,
+    startIdx: total,
+    nextIdx: total,
+    clockOffset: clk.offsetMs,
+    clockSource: clk.source,
+    startMs: Date.now() + clk.offsetMs,
+    t0: performance.now(),
+    fs: s.fs,
+    k: s.k,
+    bytes: 0,
+    lost: 0,
+    flushing: null,
+    timer: null,
+  };
+  await writeRec(recMeta(rec));
+  rec.timer = setInterval(() => { flushRecording(); }, RECORD_FLUSH_MS);
+  $("btnRec").textContent = "■ 停止記錄";
+  $("btnRec").classList.add("recording");
+  updateRecInfo();
+}
+
+async function writeRec(str) {
+  rec.bytes += str.length;
+  if (rec.writable) await rec.writable.write(str);
+  else rec.parts.push(str);
+}
+
+function flushRecording() {
+  if (!rec || rec.flushing) return rec ? rec.flushing : null;
+  rec.flushing = (async () => {
+    const end = total;
+    let i = rec.nextIdx;
+    const oldest = oldestIdx();
+    if (i < oldest) { rec.lost += oldest - i; i = oldest; }   /* only if a flush stalled > ~65 s */
+    if (i < end) {
+      const lines = new Array(end - i);
+      for (let n = 0; i < end; i++, n++) {
+        const r = ring[i & MASK];
+        /* filtered_V only on rows where a resampled point exists (every decim-th row) */
+        const f = (i % decim === 0 && i < fPos) ? dring[(i / decim) & MASK].toFixed(6) : "";
+        lines[n] = ((i - rec.startIdx) / rec.fs).toFixed(6) + "," + (r * rec.k).toFixed(5) + "," + r + "," + f;
+      }
+      rec.nextIdx = end;
+      await writeRec(lines.join("\n") + "\n");
+    }
+    updateRecInfo();
+    rec.flushing = null;
+  })();
+  return rec.flushing;
+}
+
+function updateRecInfo() {
+  if (!rec) { $("recInfo").textContent = ""; return; }
+  const samples = rec.nextIdx - rec.startIdx;
+  const sec = (performance.now() - rec.t0) / 1000;
+  let t = `記錄中 ${fmtDuration(sec)} · ${samples.toLocaleString()} 筆 · ${fmtBytes(rec.bytes)} · 開始 ${fmtWall(rec.startMs).slice(11, 23)} (${rec.clockSource.split(" ")[0]})`;
+  if (!rec.writable) t += "（暫存記憶體）";
+  if (rec.lost) t += ` · 遺失 ${rec.lost} 筆`;
+  $("recInfo").textContent = t;
+}
+
+async function stopRecording() {
+  if (!rec) return;
+  const r = rec;
+  clearInterval(r.timer);
+  if (r.flushing) await r.flushing;
+  await flushRecording();
+  const samples = r.nextIdx - r.startIdx;
+  const endMs = Date.now() + r.clockOffset;
+  const meta = recMeta(r, endMs);
+  rec = null;
+  try {
+    if (r.writable) {
+      await r.writable.write({ type: "write", position: 0, data: meta });   /* fill in end_time */
+      await r.writable.close();
+    } else {
+      r.parts[0] = meta;
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob(r.parts, { type: "text/csv" }));
+      a.download = r.name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+    setStatus(`記錄完成：${samples.toLocaleString()} 筆，${fmtBytes(r.bytes)}` + (r.lost ? `，遺失 ${r.lost} 筆` : ""), "ok");
+  } catch (e) {
+    setStatus("記錄存檔失敗：" + e.message, "err");
+  }
+  $("btnRec").textContent = "● 開始記錄";
+  $("btnRec").classList.remove("recording");
+  updateRecInfo();
+}
+
+$("btnRec").onclick = () => (rec ? stopRecording() : startRecording());
+window.addEventListener("beforeunload", (e) => {
+  if (rec) { e.preventDefault(); e.returnValue = ""; }
+});
+
+for (const [cv, vId] of [[canvas, "vdiv"], [canvasF, "fvdiv"]]) {
+  cv.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const sel = $(e.shiftKey ? vId : "tdiv");
+    const i = sel.selectedIndex + (e.deltaY > 0 ? 1 : -1);
+    if (i >= 0 && i < sel.options.length) {
+      sel.selectedIndex = i;
+      sel.dispatchEvent(new Event("input"));
+    }
+  }, { passive: false });
+}
+
+window.addEventListener("resize", () => { dirty = true; });
+
+loadChain();
+rebuildFilters();
+renderStages();
+updateLabels();
+updateRunButton();
+if (new URLSearchParams(location.search).has("demo")) startDemo();
+else if (!window.isSecureContext) setStatus("請改用 https:// 開啟本網頁，才能讀取 COM 埠", "err");
+else if (!("serial" in navigator)) setStatus("此瀏覽器不支援 Web Serial，請用 Chrome 或 Edge（仍可用模擬訊號）", "err");
+else setStatus("未連線：接上板子後按「連線」，選擇板子的 COM 埠");
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

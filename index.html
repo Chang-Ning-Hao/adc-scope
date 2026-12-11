@@ -232,6 +232,7 @@
         <select id="addType">
           <option value="bandpass">帶通 Band-pass</option>
           <option value="notch">陷波 Notch</option>
+          <option value="ahlstrom">自適應 Ahlstrom</option>
           <option value="rectify">整流 Rectify</option>
           <option value="highpass">高通 High-pass</option>
           <option value="lowpass">低通 Low-pass</option>
@@ -414,11 +415,13 @@ function ingestBytes(bytes) {
 /* ---------- Filter chain ----------
  * Stages run in order on every sample (volts in, volts out); results go to
  * dring (resampled). Band/high/low-pass are Butterworth (cascaded RBJ biquads), notch is
- * an RBJ notch biquad, rectify is |x| (full) or max(x,0) (half). */
+ * an RBJ notch biquad, rectify is |x| (full) or max(x,0) (half), ahlstrom is the
+ * Ahlstrom adaptive notch (sign-step update of a recursive f0 oscillator). */
 const FILTER_KEY = "rgt6-filter-v1";
 const STAGE_INFO = {
   bandpass: { name: "帶通", defaults: { low: 20, high: 450, order: 4 } },
   notch:    { name: "陷波", defaults: { f0: 60, q: 30 } },
+  ahlstrom: { name: "自適應陷波", defaults: { f0: 60, d: 1, fa: 200 } },
   rectify:  { name: "整流", defaults: { mode: "full" } },
   highpass: { name: "高通", defaults: { fc: 20, order: 2 } },
   lowpass:  { name: "低通", defaults: { fc: 6, order: 2 } },
@@ -439,6 +442,40 @@ function biquad(kind, f, q, fs) {
   return { kind: "bq", b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: -2 * c / a0, a2: (1 - al) / a0, z1: 0, z2: 0 };
 }
 
+/* Ahlstrom's adaptive filter for power-line noise (after T.-W. Shen's MATLAB version):
+ *   e(n+1) = 2 cos(2 pi f0 / fa) e(n) - e(n-1)          (noise oscillator)
+ *   f = [x(n+1) - e(n+1)] - [x(n) - e(n)]               (change of the output)
+ *   e(n+1) += d if f > 0, -= d if f < 0;   y(n) = x(n) - e(n)
+ * The rule assumes the signal changes little between samples compared with the
+ * noise, which holds at about 200 Hz but not at the board's 8 kHz, where it
+ * drifts. So the update runs at an internal rate fa on R-sample block means
+ * (R = fs / fa), and the noise estimate is rebuilt at the full rate by sinusoidal
+ * interpolation of e, corrected for the block mean's gain and half-block delay.
+ * With fa equal to fs it is exactly the original per-sample algorithm. */
+function ahlstrom(f0, d, fa, fs) {
+  const R = Math.max(1, Math.round(fs / fa)), th = 2 * Math.PI * f0 * R / fs, st = Math.sin(th);
+  const G = R === 1 ? 1 : Math.sin(Math.PI * f0 * R / fs) / (R * Math.sin(Math.PI * f0 / fs));
+  const wa = new Float64Array(R), wb = new Float64Array(R);
+  for (let j = 0; j < R; j++) {
+    const u = (j + (R - 1) / 2) / R;   /* position of this sample after the newest e, in update steps */
+    wa[j] = Math.sin((1 + u) * th) / st / G;
+    wb[j] = Math.sin(u * th) / st / G;
+  }
+  return { kind: "ahl", R, c2: 2 * Math.cos(th), d, wa, wb, acc: 0, j: 0, ep: 0, ec: 0, yp: 0 };
+}
+function ahlStep(op, x) {
+  op.acc += x;
+  if (++op.j === op.R) {
+    const xd = op.acc / op.R;
+    op.acc = 0; op.j = 0;
+    let en = op.c2 * op.ec - op.ep;
+    const f = (xd - en) - op.yp;
+    if (f > 0) en += op.d; else if (f < 0) en -= op.d;
+    op.ep = op.ec; op.ec = en; op.yp = xd - en;
+  }
+  return x - (op.wa[op.j] * op.ec - op.wb[op.j] * op.ep);
+}
+
 function compileChain(fs) {
   const nyq = fs / 2 * 0.98;
   const clampF = (f) => Math.min(Math.max(Number(f) || 0, 0.01), nyq);
@@ -453,6 +490,11 @@ function compileChain(fs) {
     } else if (st.type === "highpass") butter("hp", st.fc, st.order);
     else if (st.type === "lowpass") butter("lp", st.fc, st.order);
     else if (st.type === "notch") out.push(biquad("notch", clampF(st.f0), Math.max(0.1, Number(st.q) || 30), fs));
+    else if (st.type === "ahlstrom") {
+      const f0 = clampF(st.f0);
+      const fa = Math.min(fs, Math.max(Number(st.fa) || 200, 2.2 * f0));
+      out.push(ahlstrom(f0, Math.max(0, Number(st.d) || 0) / 1000, fa, fs));
+    }
     else if (st.type === "rectify") out.push({ kind: st.mode === "half" ? "half" : "abs" });
   }
   return out;
@@ -468,6 +510,8 @@ function primeOps(x) {
       op.z2 = op.b2 * x - op.a2 * y;
       op.z1 = (op.b1 + op.b2) * x - (op.a1 + op.a2) * y;
       x = y;
+    } else if (op.kind === "ahl") {
+      op.acc = 0; op.j = 0; op.ep = 0; op.ec = 0; op.yp = x;
     } else if (op.kind === "abs") x = Math.abs(x);
     else x = Math.max(x, 0);
   }
@@ -489,7 +533,8 @@ function filterNew() {
         op.z1 = op.b1 * x - op.a1 * y + op.z2;
         op.z2 = op.b2 * x - op.a2 * y;
         x = y;
-      } else if (op.kind === "abs") x = x < 0 ? -x : x;
+      } else if (op.kind === "ahl") x = ahlStep(op, x);
+      else if (op.kind === "abs") x = x < 0 ? -x : x;
       else if (x < 0) x = 0;
     }
     if (i % decim === 0) dring[(i / decim) & MASK] = x;
@@ -521,6 +566,7 @@ function rebuildFilters() {
 function stageSummary(st) {
   if (st.type === "bandpass") return `帶通 ${st.low}–${st.high} Hz`;
   if (st.type === "notch") return `陷波 ${st.f0} Hz`;
+  if (st.type === "ahlstrom") return `自適應陷波 ${st.f0} Hz`;
   if (st.type === "rectify") return st.mode === "half" ? "半波整流" : "全波整流";
   if (st.type === "highpass") return `高通 ${st.fc} Hz`;
   return `低通 ${st.fc} Hz`;
@@ -605,6 +651,20 @@ function renderStages() {
                  selField(st, "order", "階數", orders));
     } else if (st.type === "notch") {
       div.append(numField(st, "f0", "中心頻率", "Hz", 1, 0.1), numField(st, "q", "Q 值（越大越窄）", "", 1, 0.1));
+    } else if (st.type === "ahlstrom") {
+      div.append(numField(st, "f0", "雜訊頻率", "Hz", 1, 0.1),
+                 numField(st, "d", "步長 d", "mV", 0.1, 0),
+                 selField(st, "fa", "更新率", [[200, "200 Hz（原始）"], [250, "250 Hz"], [500, "500 Hz"], [1000, "1000 Hz"]]));
+      const h = document.createElement("div");
+      h.className = "hint";
+      h.textContent = "Ahlstrom 演算法：d 越大追得越快，但殘留鋸齒越大";
+      div.append(h);
+      if (st.fa <= 2 * st.f0) {
+        const w = document.createElement("div");
+        w.className = "hint"; w.style.color = "#ffb86b";
+        w.textContent = "注意：內部更新率需大於雜訊頻率的 2 倍";
+        div.append(w);
+      }
     } else if (st.type === "rectify") {
       div.append(selField(st, "mode", "方式", [["full", "全波 |x|"], ["half", "半波 max(x,0)"]]));
     } else {
@@ -613,7 +673,7 @@ function renderStages() {
     /* warn when a corner frequency is above the resampled Nyquist limit */
     const nyqOut = outRate() / 2;
     const fHigh = st.type === "bandpass" ? Math.max(st.low, st.high)
-                : st.type === "notch" ? st.f0
+                : (st.type === "notch" || st.type === "ahlstrom") ? st.f0
                 : (st.type === "lowpass" || st.type === "highpass") ? st.fc : 0;
     if (decim > 1 && fHigh > nyqOut * 0.8) {
       const w = document.createElement("div");
